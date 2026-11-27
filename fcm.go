@@ -3,14 +3,17 @@ package fcm
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
 
@@ -40,7 +43,23 @@ var (
 
 	// fcmServerUrl for testing purposes
 	fcmServerUrl = fcm_server_url
+	// fcmV1ServerUrl for testing purposes
+	fcmV1ServerUrl = fcm_v1_server_url
+
+	// httpClient is used for every request to FCM and to Google's token
+	// endpoint. It has a timeout, so a hung connection cannot block a caller
+	// for ever.
+	httpClient = &http.Client{Timeout: RequestTimeout}
+
+	// tokenSources keeps one OAuth2 token source per set of credentials. A
+	// token source caches its token and fetches a new one only when the old
+	// one is about to expire.
+	tokenSources sync.Map
 )
+
+// RequestTimeout is the longest a single request to FCM or to Google's token
+// endpoint may take.
+const RequestTimeout = 20 * time.Second
 
 // FcmClient stores the key and the Message (FcmMsg)
 type FcmClient struct {
@@ -88,34 +107,46 @@ func (c *GcmCredentialsV2) gcmCredentialsV2ToJSON() ([]byte, error) {
 	return json.Marshal(c)
 }
 
-// getToken retrieves the OAuth2 token for FCM v1 API
-func (f *FcmClient) getToken() (string, error) {
+// tokenSource returns the cached OAuth2 token source for the client's
+// credentials, creating it on first use. The key is a hash of the whole
+// credentials JSON, so changed credentials get their own token source.
+func (f *FcmClient) tokenSource() (oauth2.TokenSource, error) {
 	credentialsJSON, err := f.gcmCredentialsV2.gcmCredentialsV2ToJSON()
 	if err != nil {
 		log.Printf("Error converting credentials to JSON: %v", err)
-		return "", err
+		return nil, err
 	}
 
-	// fmt.Printf("credentialsJSON: %+v\n", string(credentialsJSON))
-
-	// log.Println("Credentials successfully converted to JSON")
+	key := fmt.Sprintf("%x", sha256.Sum256(credentialsJSON))
+	if ts, ok := tokenSources.Load(key); ok {
+		return ts.(oauth2.TokenSource), nil
+	}
 
 	config, err := google.JWTConfigFromJSON(credentialsJSON, "https://www.googleapis.com/auth/firebase.messaging")
 	if err != nil {
 		log.Printf("Error creating JWT config from JSON: %v", err)
+		return nil, err
+	}
+
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
+	ts, _ := tokenSources.LoadOrStore(key, config.TokenSource(ctx))
+	return ts.(oauth2.TokenSource), nil
+}
+
+// getToken retrieves the OAuth2 token for FCM v1 API. The token is fetched
+// from Google once per set of credentials and reused until it expires.
+func (f *FcmClient) getToken() (string, error) {
+	tokenSource, err := f.tokenSource()
+	if err != nil {
 		return "", err
 	}
 
-	// log.Println("JWT config successfully created from JSON")
-
-	tokenSource := config.TokenSource(context.Background())
 	token, err := tokenSource.Token()
 	if err != nil {
 		log.Printf("Error obtaining token: %v", err)
 		return "", err
 	}
 
-	// log.Printf("Token successfully obtained: %s", token.AccessToken)
 	return token.AccessToken, nil
 }
 
@@ -306,7 +337,7 @@ func (this *FcmClient) sendOnce() (*FcmResponseStatus, error) {
 			return fcmRespStatus, err
 		}
 
-		request, err = http.NewRequest("POST", fmt.Sprintf(fcm_v1_server_url, this.V1ProjectID), bytes.NewBuffer(jsonByte))
+		request, err = http.NewRequest("POST", fmt.Sprintf(fcmV1ServerUrl, this.V1ProjectID), bytes.NewBuffer(jsonByte))
 		request.Header.Set("Authorization", fmt.Sprintf("Bearer %v", token))
 	} else {
 		jsonByte, err = this.Message.toJsonByte()
@@ -319,8 +350,7 @@ func (this *FcmClient) sendOnce() (*FcmResponseStatus, error) {
 	}
 	request.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{}
-	response, err := client.Do(request)
+	response, err := httpClient.Do(request)
 
 	// Logging the response details
 	// log.Printf("HTTP Status: %s", response.Status)
@@ -335,8 +365,6 @@ func (this *FcmClient) sendOnce() (*FcmResponseStatus, error) {
 	if err != nil {
 		return fcmRespStatus, err
 	}
-
-	log.Printf("HTTP Body: %s", string(body))
 
 	fcmRespStatus.StatusCode = response.StatusCode
 	fcmRespStatus.RetryAfter = response.Header.Get(retry_after_header)
@@ -372,7 +400,6 @@ func (this *FcmClient) sendOnce() (*FcmResponseStatus, error) {
 	}
 	fcmRespStatus.Ok = true
 
-	fmt.Println("Debug - fcmRespStatus:", fcmRespStatus)
 	return fcmRespStatus, nil
 }
 
